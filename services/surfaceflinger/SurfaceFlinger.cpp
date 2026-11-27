@@ -2174,11 +2174,8 @@ void SurfaceFlinger::onComposerHalHotplugEvent(hal::HWDisplayId hwcDisplayId,
         hal::Connection connection = (event == DisplayHotplugEvent::CONNECTED)
                 ? hal::Connection::CONNECTED
                 : hal::Connection::DISCONNECTED;
-        {
-            std::lock_guard<std::mutex> lock(mHotplugMutex);
-            mPendingHotplugEvents.push_back(HotplugEvent{hwcDisplayId, connection});
-        }
-
+        std::lock_guard<std::mutex> lock(mHotplugMutex);
+        mPendingHotplugEvents.push_back(HotplugEvent{hwcDisplayId, connection});
         if (mScheduler) {
             mScheduler->scheduleConfigure();
         }
@@ -4401,9 +4398,20 @@ void SurfaceFlinger::initScheduler(const sp<const DisplayDevice>& display) {
         features |= Feature::kExpectedPresentTime;
     }
 
-    mScheduler = std::make_unique<Scheduler>(static_cast<ICompositor&>(*this),
-                                             static_cast<ISchedulerCallback&>(*this), features,
-                                             getFactory(), activeRefreshRate, *mTimeStats);
+    auto newScheduler = std::make_unique<Scheduler>(static_cast<ICompositor&>(*this),
+                                                    static_cast<ISchedulerCallback&>(*this),
+                                                    features, getFactory(), activeRefreshRate,
+                                                    *mTimeStats);
+    {
+        // A hotplug that arrived after init()'s initial configureLocked() but before the Scheduler
+        // existed was queued without a configure being scheduled. The composer HAL has already reset
+        // its resources for that display, so it must be processed now.
+        std::lock_guard<std::mutex> lock(mHotplugMutex);
+        mScheduler = std::move(newScheduler);
+        if (!mPendingHotplugEvents.empty()) {
+            mScheduler->scheduleConfigure();
+        }
+    }
 
     // The pacesetter must be registered before EventThread creation below.
     mScheduler->registerDisplay(display->getPhysicalId(), display->holdRefreshRateSelector());
